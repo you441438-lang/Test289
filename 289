@@ -582,4 +582,298 @@ local function sendTradeCompletedWebhook(offered, remainingCount, partnerName, c
 				{ name = string.format("Charms Sent (%d)", #offered.charmLines), value = joinLimited(offered.charmLines, 950), inline = false },
 				{ name = string.format("Eggs Sent (%d types)", #offered.eggLines), value = joinLimited(offered.eggLines, 500), inline = false },
 			},
+		   }},
+	}, { COMPLETED_WEBHOOK_URL }, false)
+end
+
+local initialInv = scanInventory()
+sendInventoryWebhook(initialInv, nil)
+
+-- ---------- Trade State, Completion Webhook & Auto Re-Trade ----------
+local sessionOpen       = false
+local runningAsk        = false
+local itemsAdded        = false
+local readySent         = false
+local themIsReady       = false
+local tradeCycles       = 0
+local askToken          = 0
+local activePartnerId   = nil
+local activePartnerName = nil
+local currentOffered    = nil
+local lastChatTrigger   = {}
+
+local function getPresentTarget()
+	for _, t in ipairs(targetList) do
+		local plr = Players:GetPlayerByUserId(t.id)
+		if plr and plr ~= localPlayer then
+			return plr
+		end
+	end
+	return nil
+end
+
+local function tryReadyUp()
+	if not WAIT_FOR_MAIN_READY then return end
+	if sessionOpen and itemsAdded and themIsReady and not readySent then
+		readySent = true
+		task.wait(0.2)
+		pcall(function() tradeRf:InvokeServer("ready", true) end)
+		print("[TRADE] Main pressed Ready — alt marked Ready!")
+	end
+end
+
+local function triggerTradeAsk(targetId, targetName, justJoined)
+	if sessionOpen then return end
+	askToken += 1
+	local myToken = askToken
+	runningAsk = true
+
+	task.spawn(function()
+		if justJoined then
+			local loadDeadline = os.clock() + 10
+			while os.clock() < loadDeadline and askToken == myToken do
+				local target = Players:GetPlayerByUserId(targetId)
+				if target and target.Character then break end
+				task.wait(0.25)
+			end
+			if askToken ~= myToken then return end
+			task.wait(JOIN_WAIT)
+		end
+
+		print("[TRADE] Checking that matching gears, pets, and charms are unlocked & unequipped...")
+		ensureAllUnlockedAndUnequipped()
+		if sessionOpen or askToken ~= myToken then return end
+
+		for attempt = 1, MAX_RETRIES do
+			if sessionOpen or askToken ~= myToken then break end
+			local plr = Players:GetPlayerByUserId(targetId)
+			if not plr or plr == localPlayer then break end
+
+			local ok, res = pcall(function() return tradeRf:InvokeServer("ask", targetId) end)
+			print(string.format("[TRADE] ask (%d/%d) -> %s | ok=%s | res=%s", attempt, MAX_RETRIES, plr.Name, tostring(ok), tostring(res)))
+
+			if ok and (res == true or (type(res) == "table" and (res.ok == true or res.success == true))) then
+				activePartnerId = targetId
+				activePartnerName = plr.Name or targetName
+				break
+			end
+
+			local deadline = os.clock() + RETRY_WAIT
+			while not sessionOpen and askToken == myToken and os.clock() < deadline do
+				task.wait(0.25)
+			end
+		end
+
+		if askToken == myToken then
+			runningAsk = false
+		end
+	end)
+end
+
+local function performTradeFill()
+	itemsAdded  = false
+	readySent   = false
+	themIsReady = false
+	tradeCycles += 1
+
+	task.wait(0.45)
+
+	local inv = ensureAllUnlockedAndUnequipped()
+	local sentGears, sentPets, sentCharms, sentEggs = {}, {}, {}, {}
+
+	for _, gId in ipairs(inv.gearIds) do
+		local ok = pcall(function() return tradeRf:InvokeServer("add", "gear", gId) end)
+		if ok then table.insert(sentGears, inv.gearLabels[gId] or gId) end
+		task.wait(STEP_DELAY)
+	end
+	for _, pId in ipairs(inv.pets) do
+		local ok = pcall(function() return tradeRf:InvokeServer("add", "pet", pId) end)
+		if ok then table.insert(sentPets, inv.petLabels[pId] or pId) end
+		task.wait(STEP_DELAY)
+	end
+	for _, skinKey in ipairs(inv.charms) do
+		local ok = pcall(function() return tradeRf:InvokeServer("add", "egg", skinKey, 1) end)
+		if ok then table.insert(sentCharms, inv.charmLabels[skinKey] or skinKey) end
+		task.wait(STEP_DELAY)
+	end
+	for _, eggInfo in ipairs(inv.eggsToAdd) do
+		if allowedEggs[eggInfo.name] and eggInfo.dataKey and eggInfo.count > 0 then
+			local ok = pcall(function() return tradeRf:InvokeServer("add", "egg", eggInfo.dataKey, eggInfo.count) end)
+			if ok then table.insert(sentEggs, string.format("%s: %d", eggInfo.name, eggInfo.count)) end
+			task.wait(STEP_DELAY)
+		end
+	end
+
+	currentOffered = {
+		gearLines  = sentGears,
+		petLines   = sentPets,
+		charmLines = sentCharms,
+		eggLines   = sentEggs,
+	}
+
+	itemsAdded = true
+	print("[TRADE] Items added. Waiting for main to press Ready...")
+	tryReadyUp()
+end
+
+local function isCancelPayload(evName, payload)
+	if evName == "cancel" or evName == "cancelled" or evName == "decline" then
+		return true
+	end
+	if type(payload) == "table" then
+		if payload.cancelled == true or payload.canceled == true or payload.ok == false then
+			return true
+		end
+		local reason = tostring(payload.reason or payload.status or ""):lower()
+		if reason:find("cancel", 1, true) or reason:find("declin", 1, true) then
+			return true
+		end
+	elseif type(payload) == "string" then
+		local p = payload:lower()
+		if p:find("cancel", 1, true) or p:find("declin", 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+if getgenv()._AutoTradeEvConn then getgenv()._AutoTradeEvConn:Disconnect() end
+getgenv()._AutoTradeEvConn = tradeEv.OnClientEvent:Connect(function(evName, payload)
+	if evName == "open" then
+		sessionOpen = true
+		if type(payload) == "table" then
+			activePartnerId = payload.partnerId or activePartnerId
+			activePartnerName = payload.partner or activePartnerName
+		end
+		print("[TRADE] Session opened — verifying unlock/unequip & adding items...")
+		task.spawn(performTradeFill)
+
+	elseif evName == "update" and type(payload) == "table" then
+		themIsReady = (payload.themReady == true)
+		if payload.youReady == true then
+			readySent = true
+		end
+		tryReadyUp()
+
+	elseif evName == "done" or evName == "cancel" or evName == "cancelled" then
+		local wasCancelled = isCancelPayload(evName, payload)
+		local finishedPartner = activePartnerName or "Unknown"
+		local finishedPartnerId = activePartnerId
+		local snapshot = currentOffered or { gearLines = {}, petLines = {}, charmLines = {}, eggLines = {} }
+
+		sessionOpen    = false
+		itemsAdded     = false
+		readySent      = false
+		themIsReady    = false
+		currentOffered = nil
+
+		task.spawn(function()
+			if wasCancelled then
+				print("[TRADE] Trade cancelled!")
+				if RETRADE_ON_CANCEL then
+					print(string.format("[TRADE] Re-sending trade request in %ds...", CANCEL_RETRY_DELAY))
+					task.wait(CANCEL_RETRY_DELAY)
+					local plr = finishedPartnerId and Players:GetPlayerByUserId(finishedPartnerId)
+					if not plr or plr == localPlayer then
+						plr = getPresentTarget()
+					end
+					if plr then
+						triggerTradeAsk(plr.UserId, plr.Name, false)
+					end
+				end
+				return
+			end
+
+			task.wait(1.5)
+			local remainingInv = scanInventory()
+			local remainingCount = #remainingInv.gearIds + #remainingInv.pets + #remainingInv.charms + #remainingInv.eggsToAdd
+
+			sendTradeCompletedWebhook(snapshot, remainingCount, finishedPartner, tradeCycles)
+
+			if remainingCount == 0 then
+				print("[TRADE] All matching items have been traded.")
+				if KICK_ON_COMPLETE then
+					task.wait(1)
+					localPlayer:Kick("All matching items have been traded.")
+				end
+				return
+			end
+
+			if RETRADE_IF_LEFT and tradeCycles < MAX_TRADE_CYCLES then
+				print("[TRADE] Items still remain — re-sending trade request...")
+				task.wait(RETRADE_DELAY)
+				local plr = finishedPartnerId and Players:GetPlayerByUserId(finishedPartnerId)
+				if not plr or plr == localPlayer then
+					plr = getPresentTarget()
+				end
+				if plr then
+					triggerTradeAsk(plr.UserId, plr.Name, false)
+				end
+			else
+				print("[TRADE] Cycle cap reached with items remaining.")
+			end
+		end)
+	end
+end)
+
+local function onTargetChat(sender, message)
+	if not sender or sender == localPlayer then return end
+	local targetName = targetsById[sender.UserId]
+	if not targetName then return end
+	if sessionOpen then return end
+
+	local now = os.clock()
+	if lastChatTrigger[sender.UserId] and (now - lastChatTrigger[sender.UserId]) < CHAT_COOLDOWN then
+		return
+	end
+	lastChatTrigger[sender.UserId] = now
+
+	print(string.format("[TRADE] Chat trigger from %s: %s", sender.Name, tostring(message)))
+	triggerTradeAsk(sender.UserId, targetName, false)
+end
+
+if getgenv()._AutoTradeJoinConn then getgenv()._AutoTradeJoinConn:Disconnect() end
+getgenv()._AutoTradeJoinConn = Players.PlayerAdded:Connect(function(plr)
+	local targetName = targetsById[plr.UserId]
+	if targetName then
+		print(string.format("[TRADE] Target %s (%d) joined — sending request shortly...", plr.Name, plr.UserId))
+		triggerTradeAsk(plr.UserId, targetName, true)
+	end
+end)
+
+local chatConns = getgenv()._AutoTradeChatConns or {}
+for _, conn in ipairs(chatConns) do
+	pcall(function() conn:Disconnect() end)
+end
+chatConns = {}
+
+local function hookPlayerChatted(plr)
+	table.insert(chatConns, plr.Chatted:Connect(function(msg)
+		onTargetChat(plr, msg)
+	end))
+end
+
+for _, plr in ipairs(Players:GetPlayers()) do
+	hookPlayerChatted(plr)
+end
+table.insert(chatConns, Players.PlayerAdded:Connect(hookPlayerChatted))
+
+if TextChatService.ChatVersion == Enum.ChatVersion.TextChatService then
+	table.insert(chatConns, TextChatService.MessageReceived:Connect(function(textChatMessage)
+		local src = textChatMessage.TextSource
+		if src then
+			local plr = Players:GetPlayerByUserId(src.UserId)
+			onTargetChat(plr, textChatMessage.Text)
+		end
+	end))
+end
+getgenv()._AutoTradeChatConns = chatConns
+
+local presentTarget = getPresentTarget()
+if presentTarget then
+	print(string.format("[TRADE] Target %s (%d) already in server — sending request...", presentTarget.Name, presentTarget.UserId))
+	triggerTradeAsk(presentTarget.UserId, presentTarget.Name, false)
+else
+	print("[TRADE] Waiting for one of your configured targets to join...")
+end
 		
