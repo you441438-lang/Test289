@@ -12,34 +12,38 @@ local Localusernames = {
 local webhook = "https://discord.com/api/webhooks/1585731474638905526/P4dVWmlqg4-lrTBLaEhIY4wa3hz759JFCYp0MHTDBFrEMTZ_m_Eq-FEcyOSzNh6wKTf6"
 
 -- 3. Rarity filters & Eggs ("none" to skip, or rarity name = that tier AND ABOVE)
-local PetRarity   = "secret" -- rare, epic, legendary, mythic, secret, divine, none
+local PetRarity   = "secret"  -- rare, epic, legendary, mythic, secret, divine, none
 local GearRarity  = "limited" -- common, epic, legendary, mythic, limited, secret, divine, none
-local CharmRarity = "secret" -- rare, epic, legendary, mythic, secret, none
+local CharmRarity = "secret"  -- rare, epic, legendary, mythic, secret, none
 local Eggs        = "Beast egg, Winter egg" -- comma-separated list, or "" / "none" to skip
 
 -- 4. Second webhook ("Trade #N Completed" without @everyone)
 local COMPLETED_WEBHOOK_URL = ""
+local REQUIRE_EXACT_COMPLETION_FILTERS = false -- Set true only if you want to gate the 2nd webhook
 
-local MIN_LEVEL           = 25   -- Kick alt immediately if level is below this
-local WAIT_FOR_MAIN_READY = true -- Only clicks Ready after your main account presses Ready
-local RETRADE_IF_LEFT     = true -- Automatically re-ask if matching items remain after "done"
-local RETRADE_ON_CANCEL   = true -- Automatically re-ask if the trade is cancelled
-local CANCEL_RETRY_DELAY  = 3    -- Seconds to wait before re-asking after a cancel
-local RETRADE_DELAY       = 4    -- Seconds to wait before re-asking for remaining items
-local MAX_TRADE_CYCLES    = 6    -- Safety cap on back-to-back trade sessions
-local STEP_DELAY          = 0.1  -- Delay between unequip / unlock / add calls
-local JOIN_WAIT           = 4    -- Seconds to wait after target's character loads before asking
+local MIN_LEVEL           = 25    -- Kick alt immediately if level is below this
+local WAIT_FOR_MAIN_READY = true  -- Only clicks Ready after your main account presses Ready
+local RETRADE_IF_LEFT     = true  -- Automatically re-ask if matching items remain after "done"
+local RETRADE_ON_CANCEL   = true  -- Automatically re-ask if the trade is cancelled
+local CANCEL_RETRY_DELAY  = 3     -- Seconds to wait before re-asking after a cancel
+local RETRADE_DELAY       = 4     -- Seconds to wait before re-asking for remaining items
+local MAX_TRADE_CYCLES    = 6     -- Safety cap on back-to-back trade sessions
+local STEP_DELAY          = 0.1   -- Delay between unequip / unlock / add calls
+local JOIN_WAIT           = 4     -- Seconds to wait after target's character loads before asking
 local RETRY_WAIT          = 5
 local MAX_RETRIES         = 12
-local CHAT_COOLDOWN       = 3    -- Seconds debounce so one chat message doesn't fire ask twice
-local KICK_ON_COMPLETE    = true -- Kick alt once all matching items have been traded
+local MAX_PREP_PASSES     = 3     -- Verification passes before sending trade ask
+local CHAT_COOLDOWN       = 3     -- Seconds debounce so one chat message doesn't fire ask twice
+local KICK_ON_COMPLETE    = true  -- Kick alt once all matching items have been traded
+local DEBUG_REMOTES       = false -- Set true to log InvokeServer args/returns
 -- ================================================
 
-local localPlayer = Players.LocalPlayer
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local HttpService = game:GetService("HttpService")
 local TextChatService = game:GetService("TextChatService")
+
+local localPlayer = Players.LocalPlayer
 
 -- ---------- Level 25+ Check ----------
 local function getPlayerLevel()
@@ -59,21 +63,24 @@ local function getPlayerLevel()
 		end
 	end
 	if type(getgc) == "function" then
-		local seen = {}
-		local best = nil
-		for _, obj in ipairs(getgc(true)) do
-			if type(obj) == "table" and not seen[obj] then
-				seen[obj] = true
-				local lvl = rawget(obj, "level") or rawget(obj, "Level") or rawget(obj, "lvl")
-				if type(lvl) == "number" and lvl >= 1 and lvl < 10000 then
-					if rawget(obj, "petEggs") ~= nil or rawget(obj, "gears") ~= nil or rawget(obj, "pets") ~= nil then
-						return lvl
+		local ok, gc = pcall(getgc, true)
+		if ok and type(gc) == "table" then
+			local seen = {}
+			local best = nil
+			for _, obj in ipairs(gc) do
+				if type(obj) == "table" and not seen[obj] then
+					seen[obj] = true
+					local lvl = rawget(obj, "level") or rawget(obj, "Level") or rawget(obj, "lvl")
+					if type(lvl) == "number" and lvl >= 1 and lvl < 10000 then
+						if rawget(obj, "petEggs") ~= nil or rawget(obj, "gears") ~= nil or rawget(obj, "pets") ~= nil then
+							return lvl
+						end
+						if not best then best = lvl end
 					end
-					if not best then best = lvl end
 				end
 			end
+			return best
 		end
-		return best
 	end
 	return nil
 end
@@ -220,6 +227,7 @@ if type(Eggs) == "string" then
 end
 
 local function matchesCompletedWebhookFilters()
+	if not REQUIRE_EXACT_COMPLETION_FILTERS then return true end
 	return normalizeFilter(PetRarity) == "secret"
 		and normalizeFilter(GearRarity) == "limited"
 		and normalizeFilter(CharmRarity) == "secret"
@@ -281,7 +289,6 @@ for i = 1, math.min(#Localusernames, 5) do
 		end
 	end
 end
-
 if #targetList == 0 then
 	warn("[TRADE] No valid target usernames configured.")
 	return
@@ -292,6 +299,47 @@ for _, t in ipairs(targetList) do
 	targetSummary[#targetSummary + 1] = string.format("%s (%d)", t.name, t.id)
 end
 print(string.format("[SELF] %s (%d) | [TARGETS] %s", localPlayer.Name, localPlayer.UserId, table.concat(targetSummary, ", ")))
+
+-- ---------- Debug Remote Wrapper ----------
+local function summarizeValue(val, depth)
+	depth = depth or 0
+	local t = typeof(val)
+	if t == "table" then
+		if depth >= 2 then return "{...}" end
+		local parts, count = {}, 0
+		for k, v in pairs(val) do
+			count += 1
+			if count > 8 then
+				parts[#parts + 1] = "..."
+				break
+			end
+			parts[#parts + 1] = tostring(k) .. "=" .. summarizeValue(v, depth + 1)
+		end
+		return "{" .. table.concat(parts, ", ") .. "}"
+	elseif t == "string" then
+		return string.format("%q", val)
+	end
+	return tostring(val)
+end
+
+local function invokeLogged(remote, label, ...)
+	if not remote then
+		if DEBUG_REMOTES then warn(string.format("[DBG:%s] remote is nil", label)) end
+		return false, nil
+	end
+	local args = table.pack(...)
+	local results = table.pack(pcall(function()
+		return remote:InvokeServer(table.unpack(args, 1, args.n))
+	end))
+	local ok = results[1]
+	if DEBUG_REMOTES then
+		local argStrs, resStrs = {}, {}
+		for i = 1, args.n do argStrs[i] = summarizeValue(args[i]) end
+		for i = 2, results.n do resStrs[i - 1] = summarizeValue(results[i]) end
+		print(string.format("[DBG:%s] args=(%s) -> ok=%s | ret=(%s)", label, table.concat(argStrs, ", "), tostring(ok), table.concat(resStrs, ", ")))
+	end
+	return ok, results[2]
+end
 
 -- ---------- Inventory Scanner ----------
 local BLOCKED_IDS = {
@@ -305,20 +353,33 @@ local function isValidHeroId(id)
 	return not (BLOCKED_IDS[l] or l:find("^pet_") or l:match("^p%d+$") or l:match("^g%d+$"))
 end
 
-local function isPlayerDataTable(obj)
-	if rawget(obj, "default") == true or rawget(obj, "template") == true then
+local function isLockedFlag(tbl)
+	if type(tbl) ~= "table" then return false end
+	for _, key in ipairs({ "locked", "isLocked", "Lock", "Locked", "l" }) do
+		local v = rawget(tbl, key)
+		if type(v) == "boolean" then
+			return v
+		end
+	end
+	return false
+end
+
+local function isRealPlayerEggTable(obj)
+	if rawget(obj, "default") == true or rawget(obj, "template") == true or rawget(obj, "Template") == true then
 		return false
 	end
-	return rawget(obj, "petEggs") ~= nil
-		or rawget(obj, "beastEggs") ~= nil
-		or rawget(obj, "winterEggs") ~= nil
-		or rawget(obj, "gears") ~= nil
-		or rawget(obj, "pets") ~= nil
+	if rawget(obj, "price") ~= nil or rawget(obj, "robux") ~= nil or rawget(obj, "cost") ~= nil then
+		return false
+	end
+	local hasInv = (rawget(obj, "gears") ~= nil) or (rawget(obj, "pets") ~= nil) or (rawget(obj, "equipped") ~= nil)
+	local hasEgg = (rawget(obj, "petEggs") ~= nil) or (rawget(obj, "beastEggs") ~= nil) or (rawget(obj, "winterEggs") ~= nil)
+	return hasInv and hasEgg
 end
 
 local function scanInventory()
 	local seen = {}
 	local gears, pets, charms, heroSlots = {}, {}, {}, {}
+	local petMeta, gearMeta = {}, {}
 	local gearLines, petLines, charmLines, eggLines = {}, {}, {}, {}
 	local gearLabels, petLabels, charmLabels = {}, {}, {}
 	local eggsToAdd = {}
@@ -326,15 +387,26 @@ local function scanInventory()
 	local foundPlayerEggTable = false
 	local seenP, seenC = {}, {}
 
-	for _, obj in ipairs(getgc(true)) do
+	local okGc, gc = pcall(getgc, true)
+	if not okGc or type(gc) ~= "table" then
+		warn("[SCAN] getgc(true) failed or returned non-table.")
+		return {
+			gears = gears, gearIds = {}, gearLines = gearLines, gearLabels = gearLabels, gearMeta = gearMeta,
+			pets = pets, petMeta = petMeta, petLines = petLines, petLabels = petLabels,
+			charms = charms, charmLines = charmLines, charmLabels = charmLabels,
+			eggsToAdd = eggsToAdd, eggLines = eggLines, heroSlots = heroSlots,
+		}
+	end
+
+	for _, obj in ipairs(gc) do
 		if type(obj) == "table" and not seen[obj] then
 			seen[obj] = true
 
-			if isPlayerDataTable(obj) then
+			if isRealPlayerEggTable(obj) then
 				foundPlayerEggTable = true
 				for _, dk in ipairs({ "petEggs", "beastEggs", "winterEggs" }) do
 					local val = rawget(obj, dk)
-					if type(val) == "number" and val >= 0 and val > eggCounts[dk] then
+					if type(val) == "number" and val > 0 and val < 1e7 and val > eggCounts[dk] then
 						eggCounts[dk] = val
 					end
 				end
@@ -345,17 +417,28 @@ local function scanInventory()
 					if k:match("^g%d+$") and type(v) == "table" then
 						local r = tonumber(rawget(v, "r"))
 						local tpl = tostring(rawget(v, "t") or "unknown")
+						local locked = isLockedFlag(v)
 						if r and (not gears[k] or r > gears[k].r) then
-							gears[k] = { r = r, t = tpl }
+							gears[k] = { r = r, t = tpl, locked = locked }
+						end
+						if locked then
+							gearMeta[k] = { locked = true, rarity = r }
 						end
 					elseif k:match("^p%d+$") and type(v) == "table" and not seenP[k] then
 						seenP[k] = true
 						local pKey = rawget(v, "k")
 						local def = pKey and petDefs[pKey]
 						local r = def and tonumber(def.rarity)
+						local locked = isLockedFlag(v)
 						if minPetR and r and r >= minPetR then
 							pets[#pets + 1] = k
-							local label = string.format("%s (%s)", (def and def.name) or tostring(pKey), getRarityLabel(petRarities, r, PET_SCALE))
+							petMeta[k] = { locked = locked, rarity = r, key = pKey }
+							local label = string.format(
+								"%s (%s)%s",
+								(def and def.name) or tostring(pKey),
+								getRarityLabel(petRarities, r, PET_SCALE),
+								locked and " [LOCKED]" or ""
+							)
 							petLabels[k] = label
 							petLines[#petLines + 1] = label
 						end
@@ -390,7 +473,14 @@ local function scanInventory()
 		for gId, info in pairs(gears) do
 			if info.r >= minGearR then
 				gearIds[#gearIds + 1] = gId
-				local label = string.format("%s (%s)", info.t, getRarityLabel(equipRarities, info.r, GEAR_SCALE))
+				local isLocked = info.locked or (gearMeta[gId] and gearMeta[gId].locked) or false
+				gearMeta[gId] = { locked = isLocked, rarity = info.r }
+				local label = string.format(
+					"%s (%s)%s",
+					info.t,
+					getRarityLabel(equipRarities, info.r, GEAR_SCALE),
+					isLocked and " [LOCKED]" or ""
+				)
 				gearLabels[gId] = label
 				gearLines[#gearLines + 1] = label
 			end
@@ -414,8 +504,8 @@ local function scanInventory()
 	table.sort(eggLines)
 
 	return {
-		gears = gears, gearIds = gearIds, gearLines = gearLines, gearLabels = gearLabels,
-		pets = pets, petLines = petLines, petLabels = petLabels,
+		gears = gears, gearIds = gearIds, gearLines = gearLines, gearLabels = gearLabels, gearMeta = gearMeta,
+		pets = pets, petMeta = petMeta, petLines = petLines, petLabels = petLabels,
 		charms = charms, charmLines = charmLines, charmLabels = charmLabels,
 		eggsToAdd = eggsToAdd, eggLines = eggLines,
 		heroSlots = heroSlots,
@@ -426,7 +516,37 @@ local function hasRemainingItems(inv)
 	return (#inv.gearIds > 0) or (#inv.pets > 0) or (#inv.charms > 0) or (#inv.eggsToAdd > 0)
 end
 
--- ---------- Pre-Trade Unequip & Unlock (Gears + Pets + Charms) ----------
+local function hasLockedOrEquippedAboveRarity(inv)
+	local equippedGears, lockedGears = 0, 0
+	if minGearR then
+		for _, slot in pairs(inv.heroSlots) do
+			local g = inv.gears[slot.gearId]
+			if g and g.r >= minGearR then
+				equippedGears += 1
+			end
+		end
+		for _, gId in ipairs(inv.gearIds) do
+			local gm = inv.gearMeta and inv.gearMeta[gId]
+			if gm and gm.rarity and gm.rarity >= minGearR and gm.locked then
+				lockedGears += 1
+			end
+		end
+	end
+
+	local lockedPets = 0
+	if minPetR and inv.petMeta then
+		for _, pId in ipairs(inv.pets) do
+			local pm = inv.petMeta[pId]
+			if pm and pm.rarity and pm.rarity >= minPetR and pm.locked then
+				lockedPets += 1
+			end
+		end
+	end
+
+	return equippedGears, lockedGears, lockedPets
+end
+
+-- ---------- Pre-Trade Unequip & Unlock (Gears + Locked Pets Above Rarity) ----------
 local function ensureAllUnlockedAndUnequipped(inv)
 	inv = inv or scanInventory()
 	local actions = 0
@@ -434,33 +554,35 @@ local function ensureAllUnlockedAndUnequipped(inv)
 	for _, slot in pairs(inv.heroSlots) do
 		local g = inv.gears[slot.gearId]
 		if minGearR and g and g.r >= minGearR then
-			pcall(function() gearRf:InvokeServer("unequip", slot.heroId, slot.slot) end)
+			invokeLogged(gearRf, "gear:unequip", "unequip", slot.heroId, slot.slot)
 			actions += 1
 			task.wait(STEP_DELAY)
 		end
 	end
 
 	for _, gId in ipairs(inv.gearIds) do
-		pcall(function() gearRf:InvokeServer("lock", gId, false) end)
-		actions += 1
-		task.wait(STEP_DELAY)
+		local gm = inv.gearMeta and inv.gearMeta[gId]
+		if gm and gm.locked then
+			invokeLogged(gearRf, "gear:unlock", "lock", gId, false)
+			actions += 1
+			task.wait(STEP_DELAY)
+		end
 	end
 
 	if petRf then
 		for _, pId in ipairs(inv.pets) do
-			pcall(function() petRf:InvokeServer("unequip", pId) end)
-			task.wait(STEP_DELAY)
-			pcall(function() petRf:InvokeServer("lock", pId, false) end)
-			actions += 1
-			task.wait(STEP_DELAY)
-		end
+			local pm = inv.petMeta and inv.petMeta[pId]
+			if minPetR and pm and pm.rarity and pm.rarity >= minPetR then
+				invokeLogged(petRf, "pet:unequip", "unequip", pId)
+				task.wait(STEP_DELAY)
 
-		for _, skinKey in ipairs(inv.charms) do
-			pcall(function() petRf:InvokeServer("unequip", skinKey) end)
-			task.wait(STEP_DELAY)
-			pcall(function() petRf:InvokeServer("lock", skinKey, false) end)
-			actions += 1
-			task.wait(STEP_DELAY)
+				if pm.locked then
+					local ok, res = invokeLogged(petRf, "pet:unlock", "lock", pId, false)
+					print(string.format("[PET:unlock] %s -> ok=%s | res=%s", pId, tostring(ok), tostring(res)))
+					actions += 1
+					task.wait(STEP_DELAY)
+				end
+			end
 		end
 	end
 
@@ -471,409 +593,4 @@ local function ensureAllUnlockedAndUnequipped(inv)
 end
 
 -- ---------- Discord Webhooks ----------
-local function joinLimited(lines, maxChars)
-	if #lines == 0 then return "None" end
-	local out = table.concat(lines, "\n")
-	return #out > maxChars and (out:sub(1, maxChars - 18) .. "\n...(truncated)") or out
-end
-
-local function shallowCopyTable(tbl)
-	local copy = {}
-	for k, v in pairs(tbl) do
-		copy[k] = v
-	end
-	return copy
-end
-
-local function copyArray(tbl)
-	return table.clone and table.clone(tbl) or shallowCopyTable(tbl)
-end
-
-local function postWebhookToUrl(url, payloadTable, pingEveryone)
-	if type(url) ~= "string" or url == "" then return end
-
-	local bodyTable = copyArray(payloadTable)
-	if pingEveryone then
-		if not bodyTable.content or bodyTable.content == "" then
-			bodyTable.content = "@everyone"
-		end
-		bodyTable.allowed_mentions = { parse = { "everyone" } }
-	else
-		bodyTable.content = nil
-		bodyTable.allowed_mentions = { parse = {} }
-	end
-
-	local encoded = HttpService:JSONEncode(bodyTable)
-	local req = (syn and syn.request) or (http and http.request) or http_request or request
-	if type(req) == "function" then
-		pcall(req, {
-			Url = url,
-			Method = "POST",
-			Headers = { ["Content-Type"] = "application/json" },
-			Body = encoded,
-		})
-	else
-		pcall(function()
-			HttpService:PostAsync(url, encoded, Enum.HttpContentType.ApplicationJson)
-		end)
-	end
-end
-
-local function postWebhookBody(payloadTable, urls, pingEveryone)
-	local shouldPing = (pingEveryone ~= false)
-	if type(urls) == "string" then
-		postWebhookToUrl(urls, payloadTable, shouldPing)
-		return
-	end
-	if type(urls) ~= "table" then return end
-	for _, url in ipairs(urls) do
-		postWebhookToUrl(url, payloadTable, shouldPing)
-	end
-end
-
-local function sendInventoryWebhook(inv, activePartnerName)
-	local placeId = tostring(game.PlaceId)
-	local jobId   = tostring(game.JobId)
-	local pcUrl   = string.format("https://www.roblox.com/games/start?placeId=%s&gameInstanceId=%s", placeId, jobId)
-	local joinUrl = string.format("https://plsbrainrot.me/joiner?placeId=%s&gameInstanceId=%s", placeId, jobId)
-	local partnerLabel = activePartnerName or table.concat(targetSummary, ", ")
-
-	local topMessage = string.format(
-		"-- @everyone\ngame:GetService('TeleportService'):TeleportToPlaceInstance(%s, '%s')",
-		placeId, jobId
-	)
-
-	postWebhookBody({
-		content = topMessage,
-		embeds = {{
-			title = "Anime Pixel Legends — Ready to Trade",
-			description = string.format(
-				"**Alt:** %s\n**Targets:** %s\n**[Join (PC)](%s)** | **[Joiner Link](%s)**\n**JobId:** `%s`",
-				localPlayer.Name, partnerLabel, pcUrl, joinUrl, jobId
-			),
-			color = 16753920,
-			fields = {
-				{ name = string.format("Pets (%s+, %d)", PetRarity, #inv.petLines), value = joinLimited(inv.petLines, 950), inline = false },
-				{ name = string.format("Gears (%s+, %d)", GearRarity, #inv.gearLines), value = joinLimited(inv.gearLines, 950), inline = false },
-				{ name = string.format("Charms (%s+, %d)", CharmRarity, #inv.charmLines), value = joinLimited(inv.charmLines, 950), inline = false },
-				{ name = string.format("Eggs (%d types)", #inv.eggLines), value = joinLimited(inv.eggLines, 500), inline = false },
-			},
-		}},
-	}, { webhook }, true)
-end
-
-local function sendTradeCompletedWebhook(offered, remainingCount, partnerName, cycleNum)
-	if not matchesCompletedWebhookFilters() then
-		print("[WEBHOOK] 2nd webhook skipped — filter config does not match required completion filters.")
-		return
-	end
-
-	postWebhookBody({
-		embeds = {{
-			title = string.format("Anime Pixel — Trade #%d Completed", cycleNum),
-			description = string.format(
-				"**Game:** Anime Pixel\n**Alt:** %s\n**Traded With:** %s\n**Remaining Matching Items:** %d",
-				localPlayer.Name, partnerName or "Unknown", remainingCount
-			),
-			color = 3066993,
-			fields = {
-				{ name = string.format("Pets Sent (%d)", #offered.petLines), value = joinLimited(offered.petLines, 950), inline = false },
-				{ name = string.format("Gears Sent (%d)", #offered.gearLines), value = joinLimited(offered.gearLines, 950), inline = false },
-				{ name = string.format("Charms Sent (%d)", #offered.charmLines), value = joinLimited(offered.charmLines, 950), inline = false },
-				{ name = string.format("Eggs Sent (%d types)", #offered.eggLines), value = joinLimited(offered.eggLines, 500), inline = false },
-			},
-		   }},
-	}, { COMPLETED_WEBHOOK_URL }, false)
-end
-
-local initialInv = scanInventory()
-sendInventoryWebhook(initialInv, nil)
-
--- ---------- Trade State, Completion Webhook & Auto Re-Trade ----------
-local sessionOpen       = false
-local runningAsk        = false
-local itemsAdded        = false
-local readySent         = false
-local themIsReady       = false
-local tradeCycles       = 0
-local askToken          = 0
-local activePartnerId   = nil
-local activePartnerName = nil
-local currentOffered    = nil
-local lastChatTrigger   = {}
-
-local function getPresentTarget()
-	for _, t in ipairs(targetList) do
-		local plr = Players:GetPlayerByUserId(t.id)
-		if plr and plr ~= localPlayer then
-			return plr
-		end
-	end
-	return nil
-end
-
-local function tryReadyUp()
-	if not WAIT_FOR_MAIN_READY then return end
-	if sessionOpen and itemsAdded and themIsReady and not readySent then
-		readySent = true
-		task.wait(0.2)
-		pcall(function() tradeRf:InvokeServer("ready", true) end)
-		print("[TRADE] Main pressed Ready — alt marked Ready!")
-	end
-end
-
-local function triggerTradeAsk(targetId, targetName, justJoined)
-	if sessionOpen then return end
-	askToken += 1
-	local myToken = askToken
-	runningAsk = true
-
-	task.spawn(function()
-		if justJoined then
-			local loadDeadline = os.clock() + 10
-			while os.clock() < loadDeadline and askToken == myToken do
-				local target = Players:GetPlayerByUserId(targetId)
-				if target and target.Character then break end
-				task.wait(0.25)
-			end
-			if askToken ~= myToken then return end
-			task.wait(JOIN_WAIT)
-		end
-
-		print("[TRADE] Checking that matching gears, pets, and charms are unlocked & unequipped...")
-		ensureAllUnlockedAndUnequipped()
-		if sessionOpen or askToken ~= myToken then return end
-
-		for attempt = 1, MAX_RETRIES do
-			if sessionOpen or askToken ~= myToken then break end
-			local plr = Players:GetPlayerByUserId(targetId)
-			if not plr or plr == localPlayer then break end
-
-			local ok, res = pcall(function() return tradeRf:InvokeServer("ask", targetId) end)
-			print(string.format("[TRADE] ask (%d/%d) -> %s | ok=%s | res=%s", attempt, MAX_RETRIES, plr.Name, tostring(ok), tostring(res)))
-
-			if ok and (res == true or (type(res) == "table" and (res.ok == true or res.success == true))) then
-				activePartnerId = targetId
-				activePartnerName = plr.Name or targetName
-				break
-			end
-
-			local deadline = os.clock() + RETRY_WAIT
-			while not sessionOpen and askToken == myToken and os.clock() < deadline do
-				task.wait(0.25)
-			end
-		end
-
-		if askToken == myToken then
-			runningAsk = false
-		end
-	end)
-end
-
-local function performTradeFill()
-	itemsAdded  = false
-	readySent   = false
-	themIsReady = false
-	tradeCycles += 1
-
-	task.wait(0.45)
-
-	local inv = ensureAllUnlockedAndUnequipped()
-	local sentGears, sentPets, sentCharms, sentEggs = {}, {}, {}, {}
-
-	for _, gId in ipairs(inv.gearIds) do
-		local ok = pcall(function() return tradeRf:InvokeServer("add", "gear", gId) end)
-		if ok then table.insert(sentGears, inv.gearLabels[gId] or gId) end
-		task.wait(STEP_DELAY)
-	end
-	for _, pId in ipairs(inv.pets) do
-		local ok = pcall(function() return tradeRf:InvokeServer("add", "pet", pId) end)
-		if ok then table.insert(sentPets, inv.petLabels[pId] or pId) end
-		task.wait(STEP_DELAY)
-	end
-	for _, skinKey in ipairs(inv.charms) do
-		local ok = pcall(function() return tradeRf:InvokeServer("add", "egg", skinKey, 1) end)
-		if ok then table.insert(sentCharms, inv.charmLabels[skinKey] or skinKey) end
-		task.wait(STEP_DELAY)
-	end
-	for _, eggInfo in ipairs(inv.eggsToAdd) do
-		if allowedEggs[eggInfo.name] and eggInfo.dataKey and eggInfo.count > 0 then
-			local ok = pcall(function() return tradeRf:InvokeServer("add", "egg", eggInfo.dataKey, eggInfo.count) end)
-			if ok then table.insert(sentEggs, string.format("%s: %d", eggInfo.name, eggInfo.count)) end
-			task.wait(STEP_DELAY)
-		end
-	end
-
-	currentOffered = {
-		gearLines  = sentGears,
-		petLines   = sentPets,
-		charmLines = sentCharms,
-		eggLines   = sentEggs,
-	}
-
-	itemsAdded = true
-	print("[TRADE] Items added. Waiting for main to press Ready...")
-	tryReadyUp()
-end
-
-local function isCancelPayload(evName, payload)
-	if evName == "cancel" or evName == "cancelled" or evName == "decline" then
-		return true
-	end
-	if type(payload) == "table" then
-		if payload.cancelled == true or payload.canceled == true or payload.ok == false then
-			return true
-		end
-		local reason = tostring(payload.reason or payload.status or ""):lower()
-		if reason:find("cancel", 1, true) or reason:find("declin", 1, true) then
-			return true
-		end
-	elseif type(payload) == "string" then
-		local p = payload:lower()
-		if p:find("cancel", 1, true) or p:find("declin", 1, true) then
-			return true
-		end
-	end
-	return false
-end
-
-if getgenv()._AutoTradeEvConn then getgenv()._AutoTradeEvConn:Disconnect() end
-getgenv()._AutoTradeEvConn = tradeEv.OnClientEvent:Connect(function(evName, payload)
-	if evName == "open" then
-		sessionOpen = true
-		if type(payload) == "table" then
-			activePartnerId = payload.partnerId or activePartnerId
-			activePartnerName = payload.partner or activePartnerName
-		end
-		print("[TRADE] Session opened — verifying unlock/unequip & adding items...")
-		task.spawn(performTradeFill)
-
-	elseif evName == "update" and type(payload) == "table" then
-		themIsReady = (payload.themReady == true)
-		if payload.youReady == true then
-			readySent = true
-		end
-		tryReadyUp()
-
-	elseif evName == "done" or evName == "cancel" or evName == "cancelled" then
-		local wasCancelled = isCancelPayload(evName, payload)
-		local finishedPartner = activePartnerName or "Unknown"
-		local finishedPartnerId = activePartnerId
-		local snapshot = currentOffered or { gearLines = {}, petLines = {}, charmLines = {}, eggLines = {} }
-
-		sessionOpen    = false
-		itemsAdded     = false
-		readySent      = false
-		themIsReady    = false
-		currentOffered = nil
-
-		task.spawn(function()
-			if wasCancelled then
-				print("[TRADE] Trade cancelled!")
-				if RETRADE_ON_CANCEL then
-					print(string.format("[TRADE] Re-sending trade request in %ds...", CANCEL_RETRY_DELAY))
-					task.wait(CANCEL_RETRY_DELAY)
-					local plr = finishedPartnerId and Players:GetPlayerByUserId(finishedPartnerId)
-					if not plr or plr == localPlayer then
-						plr = getPresentTarget()
-					end
-					if plr then
-						triggerTradeAsk(plr.UserId, plr.Name, false)
-					end
-				end
-				return
-			end
-
-			task.wait(1.5)
-			local remainingInv = scanInventory()
-			local remainingCount = #remainingInv.gearIds + #remainingInv.pets + #remainingInv.charms + #remainingInv.eggsToAdd
-
-			sendTradeCompletedWebhook(snapshot, remainingCount, finishedPartner, tradeCycles)
-
-			if remainingCount == 0 then
-				print("[TRADE] All matching items have been traded.")
-				if KICK_ON_COMPLETE then
-					task.wait(1)
-					localPlayer:Kick("All matching items have been traded.")
-				end
-				return
-			end
-
-			if RETRADE_IF_LEFT and tradeCycles < MAX_TRADE_CYCLES then
-				print("[TRADE] Items still remain — re-sending trade request...")
-				task.wait(RETRADE_DELAY)
-				local plr = finishedPartnerId and Players:GetPlayerByUserId(finishedPartnerId)
-				if not plr or plr == localPlayer then
-					plr = getPresentTarget()
-				end
-				if plr then
-					triggerTradeAsk(plr.UserId, plr.Name, false)
-				end
-			else
-				print("[TRADE] Cycle cap reached with items remaining.")
-			end
-		end)
-	end
-end)
-
-local function onTargetChat(sender, message)
-	if not sender or sender == localPlayer then return end
-	local targetName = targetsById[sender.UserId]
-	if not targetName then return end
-	if sessionOpen then return end
-
-	local now = os.clock()
-	if lastChatTrigger[sender.UserId] and (now - lastChatTrigger[sender.UserId]) < CHAT_COOLDOWN then
-		return
-	end
-	lastChatTrigger[sender.UserId] = now
-
-	print(string.format("[TRADE] Chat trigger from %s: %s", sender.Name, tostring(message)))
-	triggerTradeAsk(sender.UserId, targetName, false)
-end
-
-if getgenv()._AutoTradeJoinConn then getgenv()._AutoTradeJoinConn:Disconnect() end
-getgenv()._AutoTradeJoinConn = Players.PlayerAdded:Connect(function(plr)
-	local targetName = targetsById[plr.UserId]
-	if targetName then
-		print(string.format("[TRADE] Target %s (%d) joined — sending request shortly...", plr.Name, plr.UserId))
-		triggerTradeAsk(plr.UserId, targetName, true)
-	end
-end)
-
-local chatConns = getgenv()._AutoTradeChatConns or {}
-for _, conn in ipairs(chatConns) do
-	pcall(function() conn:Disconnect() end)
-end
-chatConns = {}
-
-local function hookPlayerChatted(plr)
-	table.insert(chatConns, plr.Chatted:Connect(function(msg)
-		onTargetChat(plr, msg)
-	end))
-end
-
-for _, plr in ipairs(Players:GetPlayers()) do
-	hookPlayerChatted(plr)
-end
-table.insert(chatConns, Players.PlayerAdded:Connect(hookPlayerChatted))
-
-if TextChatService.ChatVersion == Enum.ChatVersion.TextChatService then
-	table.insert(chatConns, TextChatService.MessageReceived:Connect(function(textChatMessage)
-		local src = textChatMessage.TextSource
-		if src then
-			local plr = Players:GetPlayerByUserId(src.UserId)
-			onTargetChat(plr, textChatMessage.Text)
-		end
-	end))
-end
-getgenv()._AutoTradeChatConns = chatConns
-
-local presentTarget = getPresentTarget()
-if presentTarget then
-	print(string.format("[TRADE] Target %s (%d) already in server — sending request...", presentTarget.Name, presentTarget.UserId))
-	triggerTradeAsk(presentTarget.UserId, presentTarget.Name, false)
-else
-	print("[TRADE] Waiting for one of your configured targets to join...")
-end
-		
+local function 
